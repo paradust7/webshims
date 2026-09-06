@@ -26,6 +26,8 @@ SOFTWARE.
 
 #include "emsocketctl.h"
 #include <iostream>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 #include <mutex>
 #include <condition_variable>
@@ -74,18 +76,34 @@ void emsocket_set_proxy(const char *url) {
     });
 }
 
-EM_JS(void, _set_vpn, (const char *vpn), {
-    setVPN(UTF8ToString(vpn));
+EM_JS(char*, _get_address, (), {
+    return stringToNewUTF8(self.assignment ? self.assignment.address : "");
 });
 
+// The address the proxy assigned this instance, which is what a player
+// shares to be joined. Writes it to buf and returns 0, or returns -1 if the
+// proxy has not answered yet or buf is too small.
+//
+// The passcode that goes with the address is deliberately not available
+// here. It never leaves the I/O worker.
 EMSCRIPTEN_KEEPALIVE
 extern "C"
-void emsocket_set_vpn(const char *vpn) {
-    char *vpncopy = strdup(vpn);
-    emsocket_run_on_io_thread(false, [vpncopy]() {
-        _set_vpn(vpncopy);
-        free(vpncopy);
+int emsocket_get_address(char *buf, size_t len) {
+    char *address = nullptr;
+    emsocket_run_on_io_thread(true, [&address]() {
+        address = _get_address();
     });
+    if (!address) {
+        return -1;
+    }
+    size_t n = strlen(address);
+    int result = -1;
+    if (n > 0 && n < len) {
+        memcpy(buf, address, n + 1);
+        result = 0;
+    }
+    free(address);
+    return result;
 }
 
 static void io_thread_reenter(void) {

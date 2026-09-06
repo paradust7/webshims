@@ -3,48 +3,189 @@
 self.proxyUrl = "";
 function setProxy(url) {
     self.proxyUrl = url;
+    // An address is wanted as soon as there is a proxy to ask for one.
+    requestAssignment().catch(() => { /* reported by whoever needs it */ });
 }
 self.setProxy = setProxy;
 
-self.vpnCode = "";
-function setVPN(code) {
-  self.vpnCode = code;
-}
-self.setVPN = setVPN;
+// The address this instance was given, and the passcode that lets it bind
+// ports on that address. The address is what a player shares to be joined.
+// The passcode is not: it stays in this worker and goes no further.
+self.assignment = null;
+let assignmentPending = null;
 
-function inet_ntop(n) {
-    const a = (n >> 24) & 0xFF;
-    const b = (n >> 16) & 0xFF;
-    const c = (n >>  8) & 0xFF;
-    const d = (n >>  0) & 0xFF;
-    return `${a}.${b}.${c}.${d}`;
+// Asks the proxy for an address. Requests made while one is in flight share
+// the answer, so an instance only ever holds one assignment.
+function requestAssignment() {
+    if (self.assignment) {
+        return Promise.resolve(self.assignment);
+    }
+    if (assignmentPending) {
+        return assignmentPending;
+    }
+    assignmentPending = new Promise((resolve, reject) => {
+        const ws = new WebSocket(proxyUrl);
+        let settled = false;
+        const settle = (assignment, err) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            assignmentPending = null;
+            ws.onopen = ws.onerror = ws.onclose = ws.onmessage = null;
+            ws.close();
+            if (assignment) {
+                self.assignment = assignment;
+                resolve(assignment);
+            } else {
+                reject(err);
+            }
+        };
+        ws.onopen = () => { ws.send('NEWADDR'); };
+        ws.onerror = () => { settle(null, new Error("Proxy connection failed")); };
+        ws.onclose = () => { settle(null, new Error("Proxy closed before answering")); };
+        ws.onmessage = (e) => {
+            const parts = (typeof e.data === 'string') ? e.data.split(' ') : [];
+            if (parts.length !== 3 || parts[0] !== 'ADDR') {
+                settle(null, new Error("Invalid response to NEWADDR"));
+                return;
+            }
+            settle({address: parts[1], passcode: parts[2]}, null);
+        };
+    });
+    return assignmentPending;
 }
-self.inet_ntop = inet_ntop;
+self.requestAssignment = requestAssignment;
 
-function inet_pton(ip) {
-    const ret = new ArrayBuffer(4);
-    const v = new DataView(ret);
-    var [a, b, c, d] = ip.split('.');
-    v.setUint8(0, parseInt(a));
-    v.setUint8(1, parseInt(b));
-    v.setUint8(2, parseInt(c));
-    v.setUint8(3, parseInt(d));
+// Called when the proxy refuses a bind, which means the assignment it was
+// made with is gone: it expired, or the proxy was restarted.
+function invalidateAssignment(stale) {
+    if (self.assignment && stale && self.assignment.passcode === stale.passcode) {
+        self.assignment = null;
+    }
+}
+self.invalidateAssignment = invalidateAssignment;
+
+// Network type token used in proxy requests, from an address literal.
+// Only IPv6 literals contain a colon.
+function ipFamily(ip) {
+    return ip.indexOf(':') === -1 ? 'IPV4' : 'IPV6';
+}
+self.ipFamily = ipFamily;
+
+// An IPv6 address literal as 16 bytes. Handles :: compression and the
+// trailing IPv4 form, as inet_pton(AF_INET6) does.
+function inet6_pton(ip) {
+    if (ipFamily(ip) === 'IPV4') {
+        // A peer out on the IPv4 internet travels as ::ffff:1.2.3.4
+        ip = '::ffff:' + ip;
+    }
+    // A zone index means nothing here.
+    const zone = ip.indexOf('%');
+    if (zone !== -1) {
+        ip = ip.slice(0, zone);
+    }
+    // Fold a trailing dotted-quad into the two groups it stands for.
+    const lastColon = ip.lastIndexOf(':');
+    const tail = ip.slice(lastColon + 1);
+    if (tail.indexOf('.') !== -1) {
+        const quad = tail.split('.');
+        if (quad.length !== 4) {
+            throw new Error("Invalid IPv6 address: " + ip);
+        }
+        const b = quad.map((part) => {
+            const v = Number(part);
+            if (!/^[0-9]{1,3}$/.test(part) || v > 255) {
+                throw new Error("Invalid IPv6 address: " + ip);
+            }
+            return v;
+        });
+        ip = ip.slice(0, lastColon + 1) +
+             ((b[0] << 8) | b[1]).toString(16) + ':' +
+             ((b[2] << 8) | b[3]).toString(16);
+    }
+    const halves = ip.split('::');
+    if (halves.length > 2) {
+        throw new Error("Invalid IPv6 address: " + ip);
+    }
+    const head = halves[0] ? halves[0].split(':') : [];
+    let groups;
+    if (halves.length === 1) {
+        groups = head;
+    } else {
+        const rest = halves[1] ? halves[1].split(':') : [];
+        const missing = 8 - head.length - rest.length;
+        if (missing < 1) {
+            throw new Error("Invalid IPv6 address: " + ip);
+        }
+        groups = head.concat(new Array(missing).fill('0'), rest);
+    }
+    if (groups.length !== 8) {
+        throw new Error("Invalid IPv6 address: " + ip);
+    }
+    const ret = new ArrayBuffer(16);
+    const view = new DataView(ret);
+    for (let i = 0; i < 8; i++) {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(groups[i])) {
+            throw new Error("Invalid IPv6 address: " + ip);
+        }
+        view.setUint16(2 * i, parseInt(groups[i], 16));
+    }
     return ret;
 }
-self.inet_pton = inet_pton;
+self.inet6_pton = inet6_pton;
 
-self.EP_MAGIC = 0x778B4CF3;
+// 16 bytes as an IPv6 address literal, compressing the longest run of zero
+// groups the way RFC 5952 asks for.
+function inet6_ntop(bytes) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, 16);
+    const groups = [];
+    for (let i = 0; i < 8; i++) {
+        groups.push(view.getUint16(2 * i));
+    }
+    let bestStart = -1;
+    let bestLen = 0;
+    let start = -1;
+    for (let i = 0; i < 8; i++) {
+        if (groups[i] !== 0) {
+            start = -1;
+            continue;
+        }
+        if (start === -1) {
+            start = i;
+        }
+        if (i - start + 1 > bestLen) {
+            bestStart = start;
+            bestLen = i - start + 1;
+        }
+    }
+    if (bestLen === 5 && bestStart === 0 && groups[5] === 0xffff) {
+        // An IPv4-mapped address is handed back as the IPv4 address it
+        // stands for, so that nothing above here has to know about mapping.
+        const b = new Uint8Array(bytes.buffer, bytes.byteOffset + 12, 4);
+        return `${b[0]}.${b[1]}.${b[2]}.${b[3]}`;
+    }
+    const hex = groups.map((g) => g.toString(16));
+    if (bestLen < 2) {
+        return hex.join(':');
+    }
+    return hex.slice(0, bestStart).join(':') + '::' + hex.slice(bestStart + bestLen).join(':');
+}
+self.inet6_ntop = inet6_ntop;
 
+self.EP_MAGIC = 0x778B4CF6;
+self.EP_HEADER_LEN = 24;
+
+// Data on a bound link is encapsulated with a 24 byte header.
+// Magic      - 4 bytes EP_MAGIC
+// Address    - 16 bytes, the other end of the datagram
+// Port       - 2 bytes
+// Packet Len - 2 bytes
 function unencapsulate(data) {
-    // Data is encapsulated with a 12 byte header.
-    // Magic      - 4 bytes EP_MAGIC
-    // Dest IP    - 4 bytes 0xAABBCCDD for AA.BB.CC.DD
-    // Dest Port  - 2 bytes
-    // Packet Len - 2 bytes
     if (!(data instanceof ArrayBuffer)) {
         throw new Error("Received text over encapsulated channel");
     }
-    if (data.byteLength < 12) {
+    if (data.byteLength < EP_HEADER_LEN) {
         throw new Error("Encapsulated header not present (short message)");
     }
     const view = new DataView(data);
@@ -52,24 +193,24 @@ function unencapsulate(data) {
     if (magic != EP_MAGIC) {
         throw new Error("Encapsulated packet header corrupted");
     }
-    const src_ip = inet_ntop(view.getUint32(4));
-    const src_port = view.getUint16(8);
-    const pktlen = view.getUint16(10);
-    if (data.byteLength != 12 + pktlen) {
+    const src_ip = inet6_ntop(new Uint8Array(data, 4, 16));
+    const src_port = view.getUint16(20);
+    const pktlen = view.getUint16(22);
+    if (data.byteLength != EP_HEADER_LEN + pktlen) {
         throw new Error("Invalid encapsulated packet length");
     }
-    return [src_ip, src_port, data.slice(12)];
+    return [src_ip, src_port, data.slice(EP_HEADER_LEN)];
 }
 self.unencapsulate = unencapsulate;
 
 function encapsulate(dest_ip, dest_port, data) {
-    const edata = new ArrayBuffer(12 + data.byteLength);
+    const edata = new ArrayBuffer(EP_HEADER_LEN + data.byteLength);
     const view = new DataView(edata);
     view.setUint32(0, EP_MAGIC);
-    (new Uint8Array(edata, 4, 4)).set(new Uint8Array(inet_pton(dest_ip)));
-    view.setUint16(8, dest_port);
-    view.setUint16(10, data.byteLength);
-    (new Uint8Array(edata, 12)).set(data);
+    (new Uint8Array(edata, 4, 16)).set(new Uint8Array(inet6_pton(dest_ip)));
+    view.setUint16(20, dest_port);
+    view.setUint16(22, data.byteLength);
+    (new Uint8Array(edata, EP_HEADER_LEN)).set(data);
     return edata;
 }
 self.encapsulate = encapsulate;
@@ -90,10 +231,14 @@ class ProxyLink {
         this.ws = null;
         this.activated = false;
         this.dead = false;
-        this.encapsulated = false;
+        // Every UDP socket is bound on this instance's own address, so its
+        // traffic carries the address of the other end. TCP reaches only the
+        // proxy's own services, which are asked for by name.
+        this.encapsulated = udp;
+        this.assignment = null;
+        this.rebound = false;
         this.receive_info = null;
-        if (this.udp && vpnCode) {
-            this.encapsulated = true;
+        if (this.encapsulated) {
             this._activate();
         }
     }
@@ -105,10 +250,23 @@ class ProxyLink {
         this._activate();
     }
 
-    _activate() {
+    async _activate() {
         if (this.activated)
             throw new Error('ProxyLink activated twice');
         this.activated = true;
+        if (this.encapsulated) {
+            // Nothing can be bound before this instance has an address.
+            try {
+                this.assignment = await requestAssignment();
+            } catch (err) {
+                console.log("ProxyLink: no address assigned: " + err);
+                this._close();
+                return;
+            }
+            if (this.dead) {
+                return;
+            }
+        }
         const ws = new WebSocket(proxyUrl);
         this.ws = ws;
         ws.binaryType = "arraybuffer";
@@ -122,11 +280,11 @@ class ProxyLink {
         var req;
         // Send proxy request
         if (this.encapsulated) {
-            req = `VPN ${vpnCode} BIND IPV4 UDP ${this.bind_port}`;
+            req = `BIND ${this.assignment.passcode} UDP ${this.bind_port}`;
             this.expectHandshake = 'BIND OK';
         } else {
             const [ip, port] = this.connect_info;
-            req = `PROXY IPV4 ${this.udp ? "UDP" : "TCP"} ${ip} ${port}`;
+            req = `PROXY ${ipFamily(ip)} TCP ${ip} ${port}`;
             this.expectHandshake = 'PROXY OK';
 	}
         this.ws.send(req);
@@ -158,6 +316,23 @@ class ProxyLink {
             // Waiting for proxy auth message
             if (!this.expectHandshake) {
                 throw new Error("Invalid message before proxy request");
+            }
+            if (data === 'BIND FAILED' && !this.rebound) {
+                // The assignment is gone. Take a new address and bind again
+                // on this same connection, which the proxy left open for it.
+                this.rebound = true;
+                invalidateAssignment(this.assignment);
+                requestAssignment().then((assignment) => {
+                    if (this.dead) {
+                        return;
+                    }
+                    this.assignment = assignment;
+                    this.handleOpen();
+                }).catch((err) => {
+                    console.log("ProxyLink: no address assigned: " + err);
+                    this._close();
+                });
+                return;
             }
             if (data != this.expectHandshake) {
                 throw new Error("Invalid handshake response");

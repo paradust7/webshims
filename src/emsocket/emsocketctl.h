@@ -23,13 +23,15 @@ SOFTWARE.
 */
 #pragma once
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 void emsocket_init(void);
 void emsocket_set_proxy(const char *url);
-void emsocket_set_vpn(const char *vpn);
+int emsocket_get_address(char *buf, size_t len);
 
 #ifdef __cplusplus
 }

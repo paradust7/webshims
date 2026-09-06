@@ -41,10 +41,11 @@ namespace emsocket {
 
 class VirtualSocket {
 public:
-    static VirtualSocket* allocate(bool udp);
+    static VirtualSocket* allocate(bool udp, bool ipv6);
     static VirtualSocket* get(int fd);
     int fd() const { return fd_; }
     bool isUDP() const { return is_udp; }
+    bool isIPv6() const { return is_ipv6; }
     bool isBlocking() const { return is_blocking; }
     void setBlocking(bool value) { is_blocking = value; }
     bool isBound() const { return bindAddr.getPort() != 0; }
@@ -90,10 +91,11 @@ private:
     VirtualSocket(const VirtualSocket &) = delete;
     VirtualSocket& operator=(const VirtualSocket &) = delete;
     void reset();
-    void open(int fd, bool udp);
+    void open(int fd, bool udp, bool ipv6);
 
     int fd_;
     bool is_udp;
+    bool is_ipv6;
     bool is_blocking;
     std::atomic<bool> is_connected;
     std::atomic<bool> is_shutdown;

@@ -25,6 +25,8 @@ SOFTWARE.
 #define EMSOCKET_INTERNAL
 
 #include <list>
+#include <vector>
+#include <string>
 #include <netinet/in.h>
 #include <cassert>
 #include <cstdio>
@@ -68,7 +70,7 @@ std::mutex dbg_mutex;
 
 int emsocket_socket(int domain, int type, int protocol) {
         DBG(std::cerr << "emsocket_socket " << domain << "," << type << "," << protocol << std::endl;);
-	if (domain != AF_INET) {
+	if (domain != AF_INET && domain != AF_INET6) {
 		DBG(std::cerr << "emsocket_socket bad domain: " << domain << std::endl;);
 		errno = EINVAL;
 		return -1;
@@ -93,7 +95,7 @@ int emsocket_socket(int domain, int type, int protocol) {
 		return -1;
         }
         bool is_udp = (type == SOCK_DGRAM);
-	auto vs = VirtualSocket::allocate(is_udp);
+	auto vs = VirtualSocket::allocate(is_udp, domain == AF_INET6);
 	if (!vs) {
 		errno = EMFILE;
 		return -1;
@@ -326,6 +328,11 @@ int emsocket_getsockopt(int fd, int level, int optname, void *optval, socklen_t 
 
 int emsocket_setsockopt(int fd, int level, int optname, const void *optval, socklen_t optlen) {
     DBG(std::cerr << "emsocket_setsockopt: level=" << level << ", optname=" << optname << std::endl;);
+    if (level == IPPROTO_IPV6 && optname == IPV6_V6ONLY) {
+        // Accepted, but no effect. Our IPV6 virtual sockets are always IPV6 only.
+        return 0;
+    }
+    errno = ENOPROTOOPT;
     return -1;
 }
 
@@ -345,32 +352,122 @@ int emsocket_sockatmark(int fd);
 
 int emsocket_isfdtype(int fd, int fdtype);
 
-static void _proxy_dns_query(const char *name, uint32_t *addr) {
-    *addr = 0;
-    SocketAddr dnsAddr("10.0.0.1", 53);
-    size_t namelen = strlen(name);
-    int fd = emsocket_socket(AF_INET, SOCK_STREAM, 0);
+// The proxy's own address on its private network. Its resolver and its HTTP
+// CONNECT proxy answer here, over TCP.
+static const char *PROXY_SERVICE_ADDRESS = "fd00::1";
+
+// DNS record type tags used by the extended resolver protocol.
+static const uint8_t DNS_TAG_IPV4 = 4;
+static const uint8_t DNS_TAG_IPV6 = 6;
+
+// Reads exactly n bytes, or returns false.
+static bool _read_full(int fd, void *buf, size_t n) {
+    uint8_t *out = (uint8_t*)buf;
+    size_t have = 0;
+    while (have < n) {
+        ssize_t got = emsocket_read(fd, out + have, n - have);
+        if (got <= 0) {
+            return false;
+        }
+        have += (size_t)got;
+    }
+    return true;
+}
+
+static SocketAddr _addr_from_bytes(int family, const uint8_t *bytes) {
+    if (family == AF_INET6) {
+        struct sockaddr_in6 sin6;
+        memset(&sin6, 0, sizeof(sin6));
+        sin6.sin6_family = AF_INET6;
+        memcpy(&sin6.sin6_addr, bytes, 16);
+        return SocketAddr((struct sockaddr*)&sin6, sizeof(sin6));
+    }
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    memcpy(&sin.sin_addr, bytes, 4);
+    return SocketAddr((struct sockaddr*)&sin, sizeof(sin));
+}
+
+static bool _is_unspecified(const SocketAddr &addr) {
+    static const uint8_t zeros[16] = {0};
+    if (addr.isIPv6()) {
+        return 0 == memcmp(&addr.addr128(), zeros, 16);
+    }
+    return addr.addr32() == 0;
+}
+
+// Reads one resolver reply: a 1 byte record count followed by that many
+// records, each a 1 byte family tag (4 or 6) and 4 or 16 bytes of address.
+static bool _proxy_dns_read_reply(int fd, std::vector<SocketAddr> &out) {
+    uint8_t count;
+    if (!_read_full(fd, &count, 1)) {
+        std::cerr << "emsocket_getaddrinfo: short reply from resolver" << std::endl;
+        return false;
+    }
+    for (uint8_t i = 0; i < count; i++) {
+        uint8_t tag;
+        if (!_read_full(fd, &tag, 1)) {
+            std::cerr << "emsocket_getaddrinfo: truncated resolver record" << std::endl;
+            return false;
+        }
+        uint8_t bytes[16];
+        int family;
+        size_t len;
+        if (tag == DNS_TAG_IPV4) {
+            family = AF_INET;
+            len = 4;
+        } else if (tag == DNS_TAG_IPV6) {
+            family = AF_INET6;
+            len = 16;
+        } else {
+            std::cerr << "emsocket_getaddrinfo: bad resolver record tag " << (int)tag << std::endl;
+            return false;
+        }
+        if (!_read_full(fd, bytes, len)) {
+            std::cerr << "emsocket_getaddrinfo: truncated resolver record" << std::endl;
+            return false;
+        }
+        SocketAddr addr = _addr_from_bytes(family, bytes);
+        if (!_is_unspecified(addr)) {
+            out.push_back(addr);
+        }
+    }
+    return true;
+}
+
+// Resolves `name` through the proxy, appending the addresses found to `out`
+// in the order the proxy prefers them.
+//
+// A request is a hostname and the kind of address wanted, "A", "AAAA" or
+// "ANY", sent to the proxy's resolver. Another player is reached by their
+// address rather than by name, so nothing on the private network is resolved
+// here; this is only for names out on the internet.
+static void _proxy_dns_query(const char *name, int family, std::vector<SocketAddr> &out) {
+    std::string request(name);
+    if (family == AF_INET) {
+        request += " A";
+    } else if (family == AF_INET6) {
+        request += " AAAA";
+    } else {
+        request += " ANY";
+    }
+    SocketAddr dnsAddr(PROXY_SERVICE_ADDRESS, 53);
+    int fd = emsocket_socket(AF_INET6, SOCK_STREAM, 0);
     if (fd < 0) {
         std::cerr << "emsocket_getaddrinfo: emsocket_socket failed, errno = " << errno << std::endl;
-        goto cleanup;
+        return;
     }
     DBG(std::cerr << "CONNECTING TO DNS=" << dnsAddr << std::endl;);
     if (emsocket_connect(fd, dnsAddr.sockaddr_ptr(), dnsAddr.sockaddr_len()) != 0) {
         std::cerr << "emsocket_getaddrinfo: emsocket_connect failed, errno = " << errno << std::endl;
-        goto cleanup;
-    }
-    if (emsocket_send(fd, name, namelen, 0) != namelen) {
+    } else if (emsocket_send(fd, request.data(), request.size(), 0) != (ssize_t)request.size()) {
         std::cerr << "emsocket_getaddrinfo: emsocket_send failed, errno = " << errno << std::endl;
-        goto cleanup;
+    } else {
+        _proxy_dns_read_reply(fd, out);
     }
-    if (emsocket_read(fd, addr, 4) != 4) {
-        std::cerr << "emsocket_getaddrinfo: emsocket_read failed, errno = " << errno << std::endl;
-        goto cleanup;
-    }
-cleanup:
-    if (fd >= 0 && emsocket_close(fd) != 0) {
+    if (emsocket_close(fd) != 0) {
         std::cerr << "emsocket_getaddrinfo: emsocket_close failed, errno = " << errno << std::endl;
-
     }
 }
 
@@ -381,10 +478,16 @@ int emsocket_getaddrinfo(const char *node, const char *service, const struct add
         std::cerr << "emsocket_getaddrinfo: service field not supported" << std::endl;
         return EAI_SERVICE;
     }
-    if (hints && hints->ai_family != AF_INET) {
+    if (node == NULL) {
+        // Only used to bind a listening socket, which is not supported.
+        std::cerr << "emsocket_getaddrinfo: node field required" << std::endl;
+        return EAI_NONAME;
+    }
+    int family = hints ? hints->ai_family : AF_UNSPEC;
+    if (family != AF_UNSPEC && family != AF_INET && family != AF_INET6) {
         // Not supported
-        std::cerr << "emsocket_getaddrinfo: only AF_INET supported" << std::endl;
-        return EAI_FAIL;
+        std::cerr << "emsocket_getaddrinfo: unsupported ai_family " << family << std::endl;
+        return EAI_FAMILY;
     }
     int accepted_flags = AI_ADDRCONFIG;
     if (hints && (hints->ai_flags & accepted_flags) != hints->ai_flags) {
@@ -393,40 +496,53 @@ int emsocket_getaddrinfo(const char *node, const char *service, const struct add
         return EAI_BADFLAGS;
     }
 
-    uint32_t addr = 0;
-    // Check for IPv4 address
+    std::vector<SocketAddr> addrs;
+    // Check for an address literal before asking the proxy to resolve it.
     SocketAddr simpleAddr;
     if (simpleAddr.setIP(node)) {
-        addr = simpleAddr.addr32();
+        addrs.push_back(simpleAddr);
     } else {
-        _proxy_dns_query(node, &addr);
+        _proxy_dns_query(node, family, addrs);
     }
 
-    if (addr == 0) {
+    struct addrinfo *head = NULL;
+    struct addrinfo *tail = NULL;
+    for (size_t i = 0; i < addrs.size(); i++) {
+        const SocketAddr &addr = addrs[i];
+        if (family != AF_UNSPEC && addr.getFamily() != family) {
+            // A literal of the wrong family, or a confused proxy.
+            continue;
+        }
+        struct addrinfo *ai = (struct addrinfo*)malloc(sizeof(struct addrinfo));
+        memset(ai, 0, sizeof(struct addrinfo));
+        ai->ai_family = addr.getFamily();
+        ai->ai_socktype = hints ? hints->ai_socktype : 0;
+        ai->ai_protocol = hints ? hints->ai_protocol : 0;
+        ai->ai_addrlen = addr.sockaddr_len();
+        ai->ai_addr = (struct sockaddr*)malloc(ai->ai_addrlen);
+        socklen_t addrlen = ai->ai_addrlen;
+        addr.copyTo(ai->ai_addr, &addrlen);
+        if (tail) {
+            tail->ai_next = ai;
+        } else {
+            head = ai;
+        }
+        tail = ai;
+    }
+
+    if (!head) {
         return EAI_AGAIN;
     }
-
-    struct addrinfo *result = (struct addrinfo*)malloc(sizeof(struct addrinfo));
-    memset(result, 0, sizeof(struct addrinfo));
-    result->ai_family = AF_INET;
-    result->ai_socktype = hints ? hints->ai_socktype : 0;
-    result->ai_protocol = hints ? hints->ai_protocol : 0;
-    result->ai_addrlen = sizeof(sockaddr_in);
-
-    struct sockaddr_in* sin = (struct sockaddr_in*)malloc(sizeof(sockaddr_in));
-    memset(sin, 0, sizeof(sockaddr_in));
-    sin->sin_family = AF_INET;
-    sin->sin_addr.s_addr = addr;
-
-    result->ai_addr = (struct sockaddr*)sin;
-    *res = result;
+    *res = head;
     return 0;
 }
 
 void emsocket_freeaddrinfo(struct addrinfo *res) {
-    if (res) {
+    while (res) {
+        struct addrinfo *next = res->ai_next;
         free(res->ai_addr);
         free(res);
+        res = next;
     }
     return;
 }

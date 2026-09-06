@@ -28,9 +28,18 @@ SOFTWARE.
 #include <arpa/inet.h>
 #include <string>
 #include <cstring>
+#include <cassert>
+#include <algorithm>
 
 namespace emsocket {
 
+//
+// An IPv4 or IPv6 socket address.
+//
+// A default constructed SocketAddr has no address family yet (AF_UNSPEC).
+// Its port can still be set and read, so that a socket can be bound to a
+// port before the family of the address is known.
+//
 class SocketAddr {
 public:
     SocketAddr() {
@@ -45,71 +54,136 @@ public:
 
     SocketAddr(const struct sockaddr *addr, socklen_t addrlen) {
         clear();
-        if (addr->sa_family == AF_INET && addrlen >= sizeof(sin)) {
-            memcpy(&sin, addr, sizeof(sin));
+        if (!addr) {
+            return;
+        }
+        if (addr->sa_family == AF_INET && addrlen >= (socklen_t)sizeof(u.sin)) {
+            memcpy(&u.sin, addr, sizeof(u.sin));
+        } else if (addr->sa_family == AF_INET6 && addrlen >= (socklen_t)sizeof(u.sin6)) {
+            memcpy(&u.sin6, addr, sizeof(u.sin6));
         }
     }
 
+    int getFamily() const {
+        return u.sa.sa_family;
+    }
+
     bool isIPv4() const {
-        return true; // Only one supported at the moment
+        return u.sa.sa_family == AF_INET;
     }
 
     bool isIPv6() const {
-        return false;
+        return u.sa.sa_family == AF_INET6;
     }
 
+    // True once an address family has been established.
+    bool isValid() const {
+        return isIPv4() || isIPv6();
+    }
+
+    // Returns the address without brackets, e.g. "1.2.3.4" or "2001:db8::1".
     std::string getIP() const {
-        char buf[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &(sin.sin_addr), buf, sizeof(buf));
+        char buf[INET6_ADDRSTRLEN];
+        const void *src;
+        if (isIPv6()) {
+            src = &u.sin6.sin6_addr;
+        } else if (isIPv4()) {
+            src = &u.sin.sin_addr;
+        } else {
+            return std::string();
+        }
+        if (!inet_ntop(u.sa.sa_family, src, buf, sizeof(buf))) {
+            return std::string();
+        }
         return std::string(buf);
     }
 
-    bool setIP(std::string ip) {
-        if (1 == inet_pton(AF_INET, ip.c_str(), &(sin.sin_addr))) {
-            sin.sin_family = AF_INET;
+    // Accepts an IPv4 or IPv6 literal. Setting the address establishes the
+    // family, so any port already set is carried over.
+    bool setIP(const std::string &ip) {
+        uint16_t port = getPort();
+        struct in_addr addr4;
+        if (1 == inet_pton(AF_INET, ip.c_str(), &addr4)) {
+            clear();
+            u.sin.sin_family = AF_INET;
+            u.sin.sin_addr = addr4;
+            setPort(port);
+            return true; // success
+        }
+        struct in6_addr addr6;
+        if (1 == inet_pton(AF_INET6, ip.c_str(), &addr6)) {
+            clear();
+            u.sin6.sin6_family = AF_INET6;
+            u.sin6.sin6_addr = addr6;
+            setPort(port);
             return true; // success
         }
         return false; // fail
     }
 
     uint16_t getPort() const {
-        return ntohs(sin.sin_port);
+        return ntohs(isIPv6() ? u.sin6.sin6_port : u.sin.sin_port);
     }
 
     void setPort(uint16_t port) {
-        sin.sin_port = htons(port);
+        if (isIPv6()) {
+            u.sin6.sin6_port = htons(port);
+        } else {
+            u.sin.sin_port = htons(port);
+        }
     }
 
     SocketAddr(const SocketAddr &o) {
-        memcpy(&sin, &o.sin, sizeof(sin));
+        memcpy(&u, &o.u, sizeof(u));
     }
 
     SocketAddr& operator=(const SocketAddr &o) {
-        memcpy(&sin, &o.sin, sizeof(sin));
+        memcpy(&u, &o.u, sizeof(u));
         return *this;
     }
 
     void clear() {
-        memset(&sin, 0, sizeof(sin));
+        memset(&u, 0, sizeof(u));
     }
 
     bool isLocalHost() const {
-        return (sin.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+        if (isIPv6()) {
+            return IN6_IS_ADDR_LOOPBACK(&u.sin6.sin6_addr);
+        }
+        return (u.sin.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    }
+
+    // The loopback address of this address' family.
+    static SocketAddr localHost(bool ipv6, uint16_t port) {
+        return SocketAddr(ipv6 ? "::1" : "127.0.0.1", port);
+    }
+
+    // The wildcard address of this address' family.
+    static SocketAddr anyAddr(bool ipv6, uint16_t port) {
+        return SocketAddr(ipv6 ? "::" : "0.0.0.0", port);
     }
 
     void copyTo(struct sockaddr *addr, socklen_t *addr_len) const {
-        if (!addr) {
+        if (!addr || !addr_len) {
                 return;
         }
-        memcpy(addr, &sin, std::min((size_t)*addr_len, sizeof(sin)));
-        *addr_len = sizeof(sin);
+        socklen_t len = sockaddr_len();
+        memcpy(addr, &u.sa, std::min((size_t)*addr_len, (size_t)len));
+        *addr_len = len;
     }
 
     bool operator==(const SocketAddr &o) const {
+        if (u.sa.sa_family != o.u.sa.sa_family) {
+            return false;
+        }
+        if (isIPv6()) {
+            return (
+                u.sin6.sin6_port == o.u.sin6.sin6_port &&
+                0 == memcmp(&u.sin6.sin6_addr, &o.u.sin6.sin6_addr, sizeof(u.sin6.sin6_addr)));
+        }
         return (
-            sin.sin_family == o.sin.sin_family &&
-            sin.sin_port == o.sin.sin_port &&
-            sin.sin_addr.s_addr == o.sin.sin_addr.s_addr);
+            u.sin.sin_port == o.u.sin.sin_port &&
+            u.sin.sin_addr.s_addr == o.u.sin.sin_addr.s_addr);
     }
 
     bool operator!=(const SocketAddr &o) const {
@@ -117,24 +191,37 @@ public:
     }
 
     const struct sockaddr* sockaddr_ptr() {
-        return (const struct sockaddr*)&sin;
+        return (const struct sockaddr*)&u.sa;
     }
 
-    socklen_t sockaddr_len() {
-        return sizeof(sin);
+    socklen_t sockaddr_len() const {
+        return isIPv6() ? sizeof(u.sin6) : sizeof(u.sin);
     }
 
     uint32_t addr32() const {
-        assert(sin.sin_family == AF_INET);
-        return sin.sin_addr.s_addr;
+        assert(u.sa.sa_family == AF_INET);
+        return u.sin.sin_addr.s_addr;
+    }
+
+    const struct in6_addr& addr128() const {
+        assert(u.sa.sa_family == AF_INET6);
+        return u.sin6.sin6_addr;
     }
 
 private:
-    sockaddr_in sin;
+    union {
+        struct sockaddr sa;
+        struct sockaddr_in sin;
+        struct sockaddr_in6 sin6;
+    } u;
 };
 
 static inline std::ostream& operator<<(std::ostream &os, const SocketAddr &addr) {
-    os << addr.getIP() << ":" << addr.getPort();
+    if (addr.isIPv6()) {
+        os << "[" << addr.getIP() << "]:" << addr.getPort();
+    } else {
+        os << addr.getIP() << ":" << addr.getPort();
+    }
     return os;
 }
 

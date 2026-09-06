@@ -56,15 +56,17 @@ static WaitList<VirtualSocket*> wait_list;
 
 static std::random_device rd;
 
-void VirtualSocket::open(int fd, bool udp) {
+void VirtualSocket::open(int fd, bool udp, bool ipv6) {
     assert(fd_ == -1);
     reset();
     fd_ = fd;
     is_udp = udp;
+    is_ipv6 = ipv6;
 }
 
 void VirtualSocket::reset() {
     fd_ = -1;
+    is_ipv6 = false;
     is_connected = false;
     is_shutdown = false;
     is_blocking = true;
@@ -107,11 +109,11 @@ void VirtualSocket::linkReceived(const SocketAddr& addr, const void *buf, size_t
     wait_list.notify(this);
 }
 
-VirtualSocket* VirtualSocket::allocate(bool udp) {
+VirtualSocket* VirtualSocket::allocate(bool udp, bool ipv6) {
     VSLOCK();
     for (int idx = 0; idx < EMSOCKET_NSOCKETS; idx++) {
         if (sockets[idx].fd_ == -1) {
-            sockets[idx].open(EMSOCKET_BASE_FD + idx, udp);
+            sockets[idx].open(EMSOCKET_BASE_FD + idx, udp, ipv6);
             return &sockets[idx];
         }
     }
@@ -145,6 +147,10 @@ bool VirtualSocket::bind(const SocketAddr& addr) {
         }
         vs_port_map[port] = this;
         bindAddr = addr;
+        if (!bindAddr.isValid()) {
+            // Autobind. Use the wildcard address of the socket's family.
+            bindAddr = SocketAddr::anyAddr(is_ipv6, 0);
+        }
         bindAddr.setPort(port);
     }
     link = make_proxy_link(this, port, is_udp);
@@ -250,13 +256,17 @@ void VirtualSocket::sendto(const void *buf, size_t n, const SocketAddr& to) {
     assert(is_udp);
     assert(isBound());
     if (to.isLocalHost()) {
-        SocketAddr sourceAddr("127.0.0.1", bindAddr.getPort());
         bool sent = false;
         {
             VSLOCK();
             uint16_t port = to.getPort();
             auto it = vs_port_map.find(port);
             if (it != vs_port_map.end()) {
+                // Ports are shared between the families, so the receiver may
+                // not speak the one the sender used. It is loopback either
+                // way, so hand it the loopback address of its own family.
+                SocketAddr sourceAddr =
+                    SocketAddr::localHost(it->second->isIPv6(), bindAddr.getPort());
                 it->second->linkReceived(sourceAddr, buf, n);
                 sent = true;
             }
