@@ -102,9 +102,14 @@ void VirtualSocket::linkShutdown() {
 }
 
 void VirtualSocket::linkReceived(const SocketAddr& addr, const void *buf, size_t n) {
+    // The peer is handed over in this socket's own family. A server bound
+    // for IPv6 reads the address it is given as one, so an IPv4 peer that
+    // arrived unmapped would be read as a different address than the one
+    // that sent, and the reply would go nowhere.
+    SocketAddr from = addr.asFamily(is_ipv6);
     {
         RECVBUFLOCK();
-        recvbuf.emplace_back(addr, buf, n);
+        recvbuf.emplace_back(from, buf, n);
     }
     wait_list.notify(this);
 }

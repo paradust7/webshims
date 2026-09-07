@@ -163,6 +163,32 @@ public:
         return SocketAddr(ipv6 ? "::" : "0.0.0.0", port);
     }
 
+    // The same peer as a socket of the given family sees it. An IPv6
+    // socket sees an IPv4 peer as ::ffff:1.2.3.4, the way a real dual stack
+    // socket presents it, and that is the form the reply is sent back in.
+    // An address that has no form in the other family is left alone.
+    SocketAddr asFamily(bool ipv6) const {
+        if (!isValid() || ipv6 == isIPv6()) {
+            return *this;
+        }
+        SocketAddr out;
+        if (ipv6) {
+            out.u.sin6.sin6_family = AF_INET6;
+            uint8_t *bytes = (uint8_t *)&out.u.sin6.sin6_addr;
+            bytes[10] = 0xff;
+            bytes[11] = 0xff;
+            memcpy(&bytes[12], &u.sin.sin_addr, 4);
+        } else {
+            if (!IN6_IS_ADDR_V4MAPPED(&u.sin6.sin6_addr)) {
+                return *this;
+            }
+            out.u.sin.sin_family = AF_INET;
+            memcpy(&out.u.sin.sin_addr, ((const uint8_t *)&u.sin6.sin6_addr) + 12, 4);
+        }
+        out.setPort(getPort());
+        return out;
+    }
+
     void copyTo(struct sockaddr *addr, socklen_t *addr_len) const {
         if (!addr || !addr_len) {
                 return;
