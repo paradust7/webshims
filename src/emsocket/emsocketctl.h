@@ -32,6 +32,7 @@ extern "C" {
 void emsocket_init(void);
 void emsocket_set_proxy(const char *url);
 int emsocket_get_address(char *buf, size_t len);
+int emsocket_get_joincode(char *buf, size_t len);
 
 #ifdef __cplusplus
 }

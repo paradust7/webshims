@@ -8,9 +8,10 @@ function setProxy(url) {
 }
 self.setProxy = setProxy;
 
-// The address this instance was given, and the passcode that lets it bind
-// ports on that address. The address is what a player shares to be joined.
-// The passcode is not: it stays in this worker and goes no further.
+// The address this instance was given, the passcode that lets it bind ports
+// on that address, and the join code that invites a desktop player in. The
+// address and the join code are what a player shares to be joined. The
+// passcode is not: it stays in this worker and goes no further.
 self.assignment = null;
 let assignmentPending = null;
 
@@ -46,11 +47,11 @@ function requestAssignment() {
         ws.onclose = () => { settle(null, new Error("Proxy closed before answering")); };
         ws.onmessage = (e) => {
             const parts = (typeof e.data === 'string') ? e.data.split(' ') : [];
-            if (parts.length !== 3 || parts[0] !== 'ADDR') {
+            if (parts.length !== 4 || parts[0] !== 'ADDR') {
                 settle(null, new Error("Invalid response to NEWADDR"));
                 return;
             }
-            settle({address: parts[1], passcode: parts[2]}, null);
+            settle({address: parts[1], passcode: parts[2], joincode: parts[3]}, null);
         };
     });
     return assignmentPending;

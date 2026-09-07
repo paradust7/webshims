@@ -80,30 +80,53 @@ EM_JS(char*, _get_address, (), {
     return stringToNewUTF8(self.assignment ? self.assignment.address : "");
 });
 
+EM_JS(char*, _get_joincode, (), {
+    return stringToNewUTF8(self.assignment ? self.assignment.joincode : "");
+});
+
+// Copies out one of the strings the I/O worker holds, and frees it. Writes
+// it to buf and returns 0, or returns -1 if the proxy has not answered yet
+// or buf is too small.
+static int emsocket_copy_out(char *value, char *buf, size_t len) {
+    if (!value) {
+        return -1;
+    }
+    size_t n = strlen(value);
+    int result = -1;
+    if (n > 0 && n < len) {
+        memcpy(buf, value, n + 1);
+        result = 0;
+    }
+    free(value);
+    return result;
+}
+
 // The address the proxy assigned this instance, which is what a player
-// shares to be joined. Writes it to buf and returns 0, or returns -1 if the
-// proxy has not answered yet or buf is too small.
+// shares to be joined.
 //
 // The passcode that goes with the address is deliberately not available
 // here. It never leaves the I/O worker.
 EMSCRIPTEN_KEEPALIVE
 extern "C"
 int emsocket_get_address(char *buf, size_t len) {
-    char *address = nullptr;
-    emsocket_run_on_io_thread(true, [&address]() {
-        address = _get_address();
+    char *value = nullptr;
+    emsocket_run_on_io_thread(true, [&value]() {
+        value = _get_address();
     });
-    if (!address) {
-        return -1;
-    }
-    size_t n = strlen(address);
-    int result = -1;
-    if (n > 0 && n < len) {
-        memcpy(buf, address, n + 1);
-        result = 0;
-    }
-    free(address);
-    return result;
+    return emsocket_copy_out(value, buf, len);
+}
+
+// The join code the proxy issued along with the address. It goes in an
+// invite link, and whoever opens that link is let through to this instance
+// from desktop Luanti.
+EMSCRIPTEN_KEEPALIVE
+extern "C"
+int emsocket_get_joincode(char *buf, size_t len) {
+    char *value = nullptr;
+    emsocket_run_on_io_thread(true, [&value]() {
+        value = _get_joincode();
+    });
+    return emsocket_copy_out(value, buf, len);
 }
 
 static void io_thread_reenter(void) {
