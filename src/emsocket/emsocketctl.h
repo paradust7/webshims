@@ -30,7 +30,9 @@ extern "C" {
 #endif
 
 void emsocket_init(void);
-void emsocket_set_proxy(const char *url);
+// url is the proxy's WebSocket URL. wt_url is its WebTransport URL, which is
+// preferred when given (non-NULL and non-empty), with url as the fallback.
+void emsocket_set_proxy(const char *url, const char *wt_url);
 int emsocket_get_address(char *buf, size_t len);
 int emsocket_get_joincode(char *buf, size_t len);
 

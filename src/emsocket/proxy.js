@@ -1,12 +1,361 @@
 // This code runs on a WebWorker wrapped inside a function body.
 // To export a global symbol, assigned it through 'self'.
 self.proxyUrl = "";
-function setProxy(url) {
+self.proxyWtUrl = "";
+// The WebSocket URL is required. The WebTransport URL is optional, and when
+// given (and the browser has WebTransport) it is preferred. See ProxyChannel.
+function setProxy(url, wtUrl) {
     self.proxyUrl = url;
+    self.proxyWtUrl = wtUrl || "";
+    wtState = (self.proxyWtUrl && typeof WebTransport !== 'undefined') ? 'unknown' : 'ws';
     // An address is wanted as soon as there is a proxy to ask for one.
     requestAssignment().catch(() => { /* reported by whoever needs it */ });
 }
 self.setProxy = setProxy;
+
+// How long a first WebTransport attempt may go without an answer from the
+// proxy before WebSocket is used instead.
+const WT_PROBE_TIMEOUT_MS = 3000;
+
+// Whether WebTransport is used. 'unknown' until a first attempt hears back
+// from the proxy, which makes it 'wt', or fails or times out, which makes it
+// 'ws'. Once decided, it stays decided for the life of this instance.
+let wtState = 'ws';
+// Channels whose WebTransport attempt is waiting on that decision.
+const wtProbes = new Set();
+
+function wtDecide(state) {
+    if (wtState !== 'unknown') {
+        return;
+    }
+    wtState = state;
+    console.log("emsocket: using " + (state === 'wt' ? "WebTransport" : "WebSocket"));
+    const probes = Array.from(wtProbes);
+    wtProbes.clear();
+    for (const channel of probes) {
+        channel._probeDone(state);
+    }
+}
+
+function toArrayBuffer(u8) {
+    return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+}
+
+// Proxy connection over a WebSocket. A command and its response are each a
+// text message, and data travels in binary messages.
+class WsTransport {
+    constructor(url) {
+        this.onopen = this.onmessage = this.onclose = null;
+        const ws = new WebSocket(url);
+        this.ws = ws;
+        ws.binaryType = "arraybuffer";
+        ws.onopen = () => { this.onopen(); };
+        ws.onerror = ws.onclose = () => { this._closed(); };
+        ws.onmessage = (e) => { this.onmessage(e.data); };
+    }
+
+    sendCommand(cmd) {
+        this.ws.send(cmd);
+    }
+
+    sendData(data, datagram) {
+        this.ws.send(data);
+    }
+
+    startData() {
+    }
+
+    _closed() {
+        const cb = this.onclose;
+        this.close();
+        if (cb) {
+            cb();
+        }
+    }
+
+    close() {
+        this.onopen = this.onmessage = this.onclose = null;
+        const ws = this.ws;
+        if (ws) {
+            this.ws = null;
+            ws.onopen = ws.onerror = ws.onclose = ws.onmessage = null;
+            ws.close();
+        }
+    }
+}
+
+// Proxy connection over a WebTransport session, which carries a single
+// bidirectional stream. Commands and their responses are lines on that
+// stream. After that, a bound (UDP) link carries its traffic in datagrams,
+// and a TCP link carries its bytes on the stream.
+const WT_MAX_EARLY_DATAGRAMS = 64;
+class WtTransport {
+    constructor(url) {
+        this.onopen = this.onmessage = this.onclose = null;
+        this.dead = false;
+        this.lineMode = true;
+        this.lineBuf = new Uint8Array(0);
+        // Datagrams that beat the response to BIND, held until it is read.
+        this.earlyDatagrams = [];
+        this.writer = null;
+        this.dgWriter = null;
+        this.wt = new WebTransport(url);
+        this.wt.closed.then(() => this._closed(), () => this._closed());
+        this._run();
+    }
+
+    async _run() {
+        try {
+            await this.wt.ready;
+            if (this.dead) return;
+            const stream = await this.wt.createBidirectionalStream();
+            if (this.dead) return;
+            this.writer = stream.writable.getWriter();
+            this.dgWriter = this.wt.datagrams.writable.getWriter();
+            this._readDatagrams();
+            this.onopen();
+            await this._readStream(stream.readable.getReader());
+        } catch (err) {
+            if (!this.dead) {
+                console.log("WtTransport: " + err);
+            }
+        }
+        this._closed();
+    }
+
+    async _readStream(reader) {
+        while (!this.dead) {
+            const {value, done} = await reader.read();
+            if (done || this.dead) {
+                return;
+            }
+            if (!this.lineMode) {
+                this.onmessage(toArrayBuffer(value));
+                continue;
+            }
+            const buf = new Uint8Array(this.lineBuf.length + value.length);
+            buf.set(this.lineBuf);
+            buf.set(value, this.lineBuf.length);
+            let start = 0;
+            while (this.lineMode && !this.dead) {
+                const nl = buf.indexOf(10, start);
+                if (nl === -1) {
+                    break;
+                }
+                const line = new TextDecoder().decode(buf.subarray(start, nl));
+                start = nl + 1;
+                this.onmessage(line);
+            }
+            if (this.dead) {
+                return;
+            }
+            this.lineBuf = buf.slice(start);
+            if (!this.lineMode) {
+                this._flushEarly();
+            }
+        }
+    }
+
+    // Once out of line mode, whatever was read past the last response is
+    // data, and so are datagrams that arrived ahead of it.
+    _flushEarly() {
+        const rest = this.lineBuf;
+        this.lineBuf = new Uint8Array(0);
+        if (rest.length > 0) {
+            this.onmessage(toArrayBuffer(rest));
+        }
+        const early = this.earlyDatagrams;
+        this.earlyDatagrams = [];
+        for (const dg of early) {
+            if (this.dead) return;
+            this.onmessage(dg);
+        }
+    }
+
+    async _readDatagrams() {
+        try {
+            const reader = this.wt.datagrams.readable.getReader();
+            while (!this.dead) {
+                const {value, done} = await reader.read();
+                if (done || this.dead) {
+                    return;
+                }
+                const dg = toArrayBuffer(value);
+                if (this.lineMode) {
+                    if (this.earlyDatagrams.length < WT_MAX_EARLY_DATAGRAMS) {
+                        this.earlyDatagrams.push(dg);
+                    }
+                } else {
+                    this.onmessage(dg);
+                }
+            }
+        } catch (err) {
+            // The session going away ends this, and _run reports it.
+        }
+    }
+
+    sendCommand(cmd) {
+        this.writer.write(new TextEncoder().encode(cmd + "\n")).catch(() => { });
+    }
+
+    sendData(data, datagram) {
+        const w = datagram ? this.dgWriter : this.writer;
+        // A datagram that can not be sent is lost, as UDP would lose it. A
+        // stream that can not be written to is closing, which _run reports.
+        w.write(data).catch(() => { });
+    }
+
+    // Called from within onmessage, on the response that ends line mode.
+    startData() {
+        this.lineMode = false;
+    }
+
+    _closed() {
+        if (this.dead) return;
+        const cb = this.onclose;
+        this.close();
+        if (cb) {
+            cb();
+        }
+    }
+
+    close() {
+        if (this.dead) return;
+        this.dead = true;
+        this.onopen = this.onmessage = this.onclose = null;
+        try {
+            this.wt.close();
+        } catch (err) {
+            // Already closed.
+        }
+    }
+}
+
+// A connection to the proxy, over WebTransport when that works and WebSocket
+// otherwise.
+//
+// While it is not yet known whether WebTransport works, a channel tries it
+// first. If the proxy answers over it, it is used from then on. If the
+// attempt fails, or the proxy has not answered within WT_PROBE_TIMEOUT_MS,
+// WebSocket is used from then on, and every channel still waiting on its
+// first answer starts over on WebSocket. Starting over calls onopen again,
+// so the request is sent again on the new connection.
+//
+// onmessage receives a string for a command response, and an ArrayBuffer for
+// data. onclose is called once, when the connection is lost.
+class ProxyChannel {
+    constructor() {
+        this.onopen = this.onmessage = this.onclose = null;
+        this.transport = null;
+        this.kind = null;
+        this.probeTimer = null;
+        this.dead = false;
+        this._connect(wtState === 'ws' ? 'ws' : 'wt');
+    }
+
+    _connect(kind) {
+        let t;
+        try {
+            t = (kind === 'wt') ? new WtTransport(proxyWtUrl) : new WsTransport(proxyUrl);
+        } catch (err) {
+            console.log("ProxyChannel: " + err);
+            if (kind === 'wt') {
+                wtDecide('ws');
+                this._connect('ws');
+            } else {
+                setTimeout(() => this._closed(), 0);
+            }
+            return;
+        }
+        this.transport = t;
+        this.kind = kind;
+        t.onopen = () => {
+            if (this.onopen) this.onopen();
+        };
+        t.onmessage = (data) => {
+            if (kind === 'wt' && typeof data === 'string') {
+                // The proxy answered.
+                wtDecide('wt');
+            }
+            if (this.onmessage) this.onmessage(data);
+        };
+        t.onclose = () => {
+            if (wtProbes.has(this)) {
+                // Failed before the proxy answered, which restarts this
+                // channel on WebSocket.
+                this.transport = null;
+                wtDecide('ws');
+                return;
+            }
+            this._closed();
+        };
+        if (kind === 'wt' && wtState === 'unknown') {
+            wtProbes.add(this);
+            this.probeTimer = setTimeout(() => {
+                this.probeTimer = null;
+                console.log("ProxyChannel: no answer over WebTransport");
+                wtDecide('ws');
+            }, WT_PROBE_TIMEOUT_MS);
+        }
+    }
+
+    // Called once whether WebTransport works has been decided, on each
+    // channel that was waiting on it.
+    _probeDone(state) {
+        if (this.probeTimer) {
+            clearTimeout(this.probeTimer);
+            this.probeTimer = null;
+        }
+        if (this.dead || state === 'wt') {
+            return;
+        }
+        if (this.transport) {
+            this.transport.close();
+            this.transport = null;
+        }
+        this._connect('ws');
+    }
+
+    sendCommand(cmd) {
+        this.transport.sendCommand(cmd);
+    }
+
+    // `datagram` asks for unreliable delivery, where the transport has it.
+    sendData(data, datagram) {
+        this.transport.sendData(data, datagram);
+    }
+
+    // Must be called from onmessage, on the response after which everything
+    // received is data.
+    startData() {
+        this.transport.startData();
+    }
+
+    _closed() {
+        if (this.dead) return;
+        const cb = this.onclose;
+        this.close();
+        if (cb) {
+            cb();
+        }
+    }
+
+    close() {
+        if (this.dead) return;
+        this.dead = true;
+        this.onopen = this.onmessage = this.onclose = null;
+        wtProbes.delete(this);
+        if (this.probeTimer) {
+            clearTimeout(this.probeTimer);
+            this.probeTimer = null;
+        }
+        if (this.transport) {
+            this.transport.close();
+            this.transport = null;
+        }
+    }
+}
+self.ProxyChannel = ProxyChannel;
 
 // The address this instance was given, the passcode that lets it bind ports
 // on that address, and the join code that invites a desktop player in. The
@@ -25,7 +374,7 @@ function requestAssignment() {
         return assignmentPending;
     }
     assignmentPending = new Promise((resolve, reject) => {
-        const ws = new WebSocket(proxyUrl);
+        const ch = new ProxyChannel();
         let settled = false;
         const settle = (assignment, err) => {
             if (settled) {
@@ -33,8 +382,7 @@ function requestAssignment() {
             }
             settled = true;
             assignmentPending = null;
-            ws.onopen = ws.onerror = ws.onclose = ws.onmessage = null;
-            ws.close();
+            ch.close();
             if (assignment) {
                 self.assignment = assignment;
                 resolve(assignment);
@@ -42,11 +390,10 @@ function requestAssignment() {
                 reject(err);
             }
         };
-        ws.onopen = () => { ws.send('NEWADDR'); };
-        ws.onerror = () => { settle(null, new Error("Proxy connection failed")); };
-        ws.onclose = () => { settle(null, new Error("Proxy closed before answering")); };
-        ws.onmessage = (e) => {
-            const parts = (typeof e.data === 'string') ? e.data.split(' ') : [];
+        ch.onopen = () => { ch.sendCommand('NEWADDR'); };
+        ch.onclose = () => { settle(null, new Error("Proxy closed before answering")); };
+        ch.onmessage = (data) => {
+            const parts = (typeof data === 'string') ? data.split(' ') : [];
             if (parts.length !== 4 || parts[0] !== 'ADDR') {
                 settle(null, new Error("Invalid response to NEWADDR"));
                 return;
@@ -229,7 +576,7 @@ class ProxyLink {
         this.userBuffer = [];
         this.index = ProxyLink.links.length;
         ProxyLink.links.push(this);
-        this.ws = null;
+        this.channel = null;
         this.activated = false;
         this.dead = false;
         // Every UDP socket is bound on this instance's own address, so its
@@ -268,13 +615,11 @@ class ProxyLink {
                 return;
             }
         }
-        const ws = new WebSocket(proxyUrl);
-        this.ws = ws;
-        ws.binaryType = "arraybuffer";
-        ws.onopen = this.handleOpen.bind(this);
-        ws.onerror = this.handleError.bind(this);
-        ws.onclose = this.handleClose.bind(this);
-        ws.onmessage = this.handleMessage.bind(this);
+        const channel = new ProxyChannel();
+        this.channel = channel;
+        channel.onopen = this.handleOpen.bind(this);
+        channel.onclose = this.handleClose.bind(this);
+        channel.onmessage = this.handleMessage.bind(this);
     }
 
     handleOpen() {
@@ -287,23 +632,17 @@ class ProxyLink {
             const [ip, port] = this.connect_info;
             req = `PROXY ${ipFamily(ip)} TCP ${ip} ${port}`;
             this.expectHandshake = 'PROXY OK';
-	}
-        this.ws.send(req);
-    }
-
-    handleError() {
-        if (this.onerror) {
-            this.onerror();
         }
+        this.channel.sendCommand(req);
     }
 
     handleClose() {
         this._close();
     }
 
-    handleMessage(e) {
+    handleMessage(data) {
         try {
-            this._handleMessage(e);
+            this._handleMessage(data);
         } catch (err) {
             console.log("ProxyLink javascript exception");
             console.log(err);
@@ -311,8 +650,7 @@ class ProxyLink {
         }
     }
 
-    _handleMessage(e) {
-        const data = e.data;
+    _handleMessage(data) {
         if (!this.userEnabled) {
             // Waiting for proxy auth message
             if (!this.expectHandshake) {
@@ -386,7 +724,7 @@ class ProxyLink {
             data = new Uint8Array(data);
         }
         if (this.userEnabled) {
-            this.ws.send(data);
+            this.channel.sendData(data, this.encapsulated);
         } else {
             this.userBuffer.push(data);
         }
@@ -394,8 +732,9 @@ class ProxyLink {
 
     _enable() {
         this.userEnabled = true;
+        this.channel.startData();
         for (const data of this.userBuffer) {
-            this.ws.send(data);
+            this.channel.sendData(data, this.encapsulated);
         }
         this.userBuffer = null;
     }
@@ -404,11 +743,10 @@ class ProxyLink {
     // this link on the list.
     _close() {
         this.dead = true;
-        const ws = this.ws;
-        if (ws) {
-            ws.onopen = ws.onerror = ws.onclose = ws.onmessage = null;
-            ws.close();
-            this.ws = null;
+        const channel = this.channel;
+        if (channel) {
+            this.channel = null;
+            channel.close();
         }
         if (this.onclose) {
             this.onclose();

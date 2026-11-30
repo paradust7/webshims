@@ -62,17 +62,19 @@ void emsocket_init(void) {
     }
 }
 
-EM_JS(void, _set_proxy, (const char *url), {
-    setProxy(UTF8ToString(url));
+EM_JS(void, _set_proxy, (const char *url, const char *wt_url), {
+    setProxy(UTF8ToString(url), UTF8ToString(wt_url));
 });
 
 EMSCRIPTEN_KEEPALIVE
 extern "C"
-void emsocket_set_proxy(const char *url) {
+void emsocket_set_proxy(const char *url, const char *wt_url) {
     char *urlcopy = strdup(url);
-    emsocket_run_on_io_thread(false, [urlcopy]() {
-        _set_proxy(urlcopy);
+    char *wturlcopy = strdup(wt_url ? wt_url : "");
+    emsocket_run_on_io_thread(false, [urlcopy, wturlcopy]() {
+        _set_proxy(urlcopy, wturlcopy);
         free(urlcopy);
+        free(wturlcopy);
     });
 }
 
