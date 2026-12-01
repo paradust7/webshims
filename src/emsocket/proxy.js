@@ -13,6 +13,48 @@ function setProxy(url, wtUrl) {
 }
 self.setProxy = setProxy;
 
+// The proxies a game can be opened to the internet on, by IP address. A
+// datagram for one of these addresses goes over a connection straight to
+// that proxy (see DirectRoute) rather than through this instance's own
+// proxy, so that the host sees where this player really is. The proxies
+// refuse the relayed way in.
+//
+// `peers` is a JSON array of {ws, wt, ips}: the proxy's WebSocket URL, its
+// WebTransport URL (may be empty), and its addresses.
+let peerProxies = new Map();
+function setPeers(peers) {
+    const map = new Map();
+    for (const peer of JSON.parse(peers)) {
+        for (const ip of peer.ips) {
+            try {
+                map.set(normalizeIp(ip), {ws: peer.ws, wt: peer.wt || ""});
+            } catch (err) {
+                console.log("emsocket: bad peer proxy address " + ip + ": " + err);
+            }
+        }
+    }
+    peerProxies = map;
+}
+self.setPeers = setPeers;
+
+// One spelling for every address, so that "::ffff:1.2.3.4" and "1.2.3.4" are
+// the same peer, as are any two ways of writing an IPv6 address.
+function normalizeIp(ip) {
+    return inet6_ntop(new Uint8Array(inet6_pton(ip)));
+}
+
+// The proxy at `ip`, if it is one of the peer proxies.
+function peerProxyAt(ip) {
+    if (peerProxies.size === 0) {
+        return null;
+    }
+    try {
+        return peerProxies.get(normalizeIp(ip)) || null;
+    } catch (err) {
+        return null;
+    }
+}
+
 // How long a first WebTransport attempt may go without an answer from the
 // proxy before WebSocket is used instead.
 const WT_PROBE_TIMEOUT_MS = 3000;
@@ -243,24 +285,37 @@ class WtTransport {
 //
 // onmessage receives a string for a command response, and an ArrayBuffer for
 // data. onclose is called once, when the connection is lost.
+//
+// For a DirectRoute, `urls` ({ws, wt}) specifies the other proxy to connect
+// to. It uses the same protocol (ws or wt) that was previously decided upon.
 class ProxyChannel {
-    constructor() {
+    constructor(urls = null) {
         this.onopen = this.onmessage = this.onclose = null;
+        this.home = !urls;
+        this.urls = urls || {ws: proxyUrl, wt: proxyWtUrl};
         this.transport = null;
         this.kind = null;
         this.probeTimer = null;
         this.dead = false;
-        this._connect(wtState === 'ws' ? 'ws' : 'wt');
+        let kind;
+        if (this.home) {
+            kind = (wtState === 'ws') ? 'ws' : 'wt';
+        } else {
+            kind = (wtState === 'wt' && this.urls.wt) ? 'wt' : 'ws';
+        }
+        this._connect(kind);
     }
 
     _connect(kind) {
         let t;
         try {
-            t = (kind === 'wt') ? new WtTransport(proxyWtUrl) : new WsTransport(proxyUrl);
+            t = (kind === 'wt') ? new WtTransport(this.urls.wt) : new WsTransport(this.urls.ws);
         } catch (err) {
             console.log("ProxyChannel: " + err);
             if (kind === 'wt') {
-                wtDecide('ws');
+                if (this.home) {
+                    wtDecide('ws');
+                }
                 this._connect('ws');
             } else {
                 setTimeout(() => this._closed(), 0);
@@ -289,7 +344,7 @@ class ProxyChannel {
             }
             this._closed();
         };
-        if (kind === 'wt' && wtState === 'unknown') {
+        if (kind === 'wt' && wtState === 'unknown' && this.home) {
             wtProbes.add(this);
             this.probeTimer = setTimeout(() => {
                 this.probeTimer = null;
@@ -356,6 +411,72 @@ class ProxyChannel {
     }
 }
 self.ProxyChannel = ProxyChannel;
+
+// Maximum number of datagrams held while a DirectRoute waits for DIAL OK.
+// Anything past this is dropped.
+const DIRECT_MAX_EARLY = 64;
+
+// A connection straight to a peer proxy using DIAL.
+class DirectRoute {
+    constructor(urls, ip, port, ondata) {
+        this.label = `${ip} port ${port}`;
+        this.ready = false;
+        this.dead = false;
+        this.early = [];
+        const ch = new ProxyChannel(urls);
+        this.channel = ch;
+        ch.onopen = () => { ch.sendCommand(`DIAL ${port}`); };
+        ch.onclose = () => { this._fail("connection lost"); };
+        ch.onmessage = (data) => {
+            if (this.ready) {
+                if (data instanceof ArrayBuffer) {
+                    ondata(data);
+                }
+                return;
+            }
+            if (data !== 'DIAL OK') {
+                this._fail(data === 'DIAL FAILED' ? "nothing open there" : "bad answer to DIAL");
+                return;
+            }
+            this.ready = true;
+            ch.startData();
+            const early = this.early;
+            this.early = [];
+            for (const dg of early) {
+                ch.sendData(dg, true);
+            }
+        };
+    }
+
+    send(data) {
+        if (this.dead) {
+            return;
+        }
+        if (this.ready) {
+            this.channel.sendData(data, true);
+        } else if (this.early.length < DIRECT_MAX_EARLY) {
+            this.early.push(data);
+        }
+    }
+
+    _fail(why) {
+        if (this.dead) {
+            return;
+        }
+        console.log(`DirectRoute ${this.label}: ${why}`);
+        this.close();
+    }
+
+    close() {
+        this.dead = true;
+        this.early = [];
+        if (this.channel) {
+            const ch = this.channel;
+            this.channel = null;
+            ch.close();
+        }
+    }
+}
 
 // The address this instance was given, the passcode that lets it bind ports
 // on that address, and the join code that opens it to the internet.
@@ -585,6 +706,9 @@ class ProxyLink {
         this.assignment = null;
         this.rebound = false;
         this.receive_info = null;
+        // DirectRoutes to peer proxies, by "ip|port", made as they are first
+        // sent to.
+        this.direct = new Map();
         if (this.encapsulated) {
             this._activate();
         }
@@ -690,6 +814,13 @@ class ProxyLink {
 
     sendto(data, ip, port) {
         if (this.dead) return;
+        if (this.encapsulated) {
+            const peer = peerProxyAt(ip);
+            if (peer) {
+                this._sendDirect(peer, data, ip, port);
+                return;
+            }
+        }
         if (!this.activated) {
             this.connect_info = [ip, port];
             this._activate();
@@ -703,6 +834,24 @@ class ProxyLink {
             }
             this._send(data);
         }
+    }
+
+    // A datagram for an open port on a peer proxy. Replies are handed up as
+    // coming from exactly where it was sent, so Luanti can not tell this
+    // apart from any other UDP peer.
+    _sendDirect(peer, data, ip, port) {
+        const key = `${ip}|${port}`;
+        let route = this.direct.get(key);
+        if (!route) {
+            route = new DirectRoute(peer, ip, port, (rdata) => {
+                if (this.onmessage) {
+                    this.onmessage(rdata, ip, port);
+                }
+            });
+            this.direct.set(key, route);
+        }
+        // Copied for the same reason as in _send().
+        route.send(new Uint8Array(data));
     }
 
     send(data) {
@@ -742,6 +891,10 @@ class ProxyLink {
     // this link on the list.
     _close() {
         this.dead = true;
+        for (const route of this.direct.values()) {
+            route.close();
+        }
+        this.direct.clear();
         const channel = this.channel;
         if (channel) {
             this.channel = null;

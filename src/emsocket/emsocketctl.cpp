@@ -78,6 +78,26 @@ void emsocket_set_proxy(const char *url, const char *wt_url) {
     });
 }
 
+EM_JS(void, _set_peers, (const char *peers), {
+    setPeers(UTF8ToString(peers));
+});
+
+// Peer proxies. If the application attempts to connect to one of these
+// addresses, the normal proxy is bypassed and a direct connection is made
+// using the DIAL command instead.
+//
+// peers is a json array, one entry for each peer. An entry has form:
+//   {"ws": url, "wt": url, "ips": [address, ...]}.
+EMSCRIPTEN_KEEPALIVE
+extern "C"
+void emsocket_set_peers(const char *peers) {
+    char *copy = strdup(peers ? peers : "[]");
+    emsocket_run_on_io_thread(false, [copy]() {
+        _set_peers(copy);
+        free(copy);
+    });
+}
+
 EM_JS(char*, _get_address, (), {
     return stringToNewUTF8(self.assignment ? self.assignment.address : "");
 });
