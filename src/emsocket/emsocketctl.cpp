@@ -118,9 +118,9 @@ int emsocket_get_address(char *buf, size_t len) {
     return emsocket_copy_out(value, buf, len);
 }
 
-// The join code the proxy issued along with the address. It goes in an
-// invite link, and whoever opens that link is let through to this instance
-// from desktop Luanti.
+// The join code the proxy issued along with the address. The launcher sends
+// it back to the proxy to open this instance to desktop/mobile players on the
+// internet.
 EMSCRIPTEN_KEEPALIVE
 extern "C"
 int emsocket_get_joincode(char *buf, size_t len) {

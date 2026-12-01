@@ -358,9 +358,8 @@ class ProxyChannel {
 self.ProxyChannel = ProxyChannel;
 
 // The address this instance was given, the passcode that lets it bind ports
-// on that address, and the join code that invites a desktop player in. The
-// address and the join code are what a player shares to be joined. The
-// passcode is not: it stays in this worker and goes no further.
+// on that address, and the join code that opens it to the internet.
+// The passcode stays in this worker and remains private.
 self.assignment = null;
 let assignmentPending = null;
 
